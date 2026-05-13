@@ -1,0 +1,6 @@
+name = Scheduled Logout
+description = Automatically logs out all users at 3 AM Los Angeles time daily
+core = 7.x
+version = 7.x-1.0
+package = Custom
+configure = admin/config/people/scheduled-logout

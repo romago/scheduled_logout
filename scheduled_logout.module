@@ -1,0 +1,193 @@
+<?php
+/**
+ * @file
+ * Scheduled Logout module - automatically logs out all users at scheduled time
+ */
+
+/**
+ * Implements hook_menu().
+ */
+function scheduled_logout_menu() {
+  $items = array();
+  
+  $items['admin/config/people/scheduled-logout'] = array(
+    'title' => 'Scheduled Logout',
+    'description' => 'Configure automatic logout time',
+    'page callback' => 'drupal_get_form',
+    'page arguments' => array('scheduled_logout_admin_form'),
+    'access arguments' => array('administer site configuration'),
+    'type' => MENU_NORMAL_ITEM,
+  );
+  
+  $items['admin/scheduled-logout/test'] = array(
+    'title' => 'Test Scheduled Logout',
+    'page callback' => 'scheduled_logout_test',
+    'access arguments' => array('administer site configuration'),
+    'type' => MENU_CALLBACK,
+  );
+  
+  return $items;
+}
+
+/**
+ * Admin configuration form.
+ */
+function scheduled_logout_admin_form($form, &$form_state) {
+  $form['scheduled_logout_enabled'] = array(
+    '#type' => 'checkbox',
+    '#title' => t('Enable automatic logout'),
+    '#default_value' => variable_get('scheduled_logout_enabled', 1),
+    '#description' => t('Check to enable automatic logout at scheduled time'),
+  );
+  
+  $form['scheduled_logout_hour'] = array(
+    '#type' => 'select',
+    '#title' => t('Logout time (hour)'),
+    '#options' => drupal_map_assoc(range(0, 23)),
+    '#default_value' => variable_get('scheduled_logout_hour', 3),
+    '#description' => t('Hour in Los Angeles time (0-23)'),
+  );
+  
+  $form['scheduled_logout_minute'] = array(
+    '#type' => 'select',
+    '#title' => t('Logout time (minute)'),
+    '#options' => array(0 => '00', 15 => '15', 30 => '30', 45 => '45'),
+    '#default_value' => variable_get('scheduled_logout_minute', 0),
+    '#description' => t('Minute (00, 15, 30, 45)'),
+  );
+  
+  $form['info'] = array(
+    '#markup' => '<div style="background: #d9edf7; padding: 15px; margin-top: 20px; border: 1px solid #bce8f1; border-radius: 4px;">' .
+                 '<h3>Текущий статус:</h3>' .
+                 '<p><strong>Последний запуск:</strong> ' . 
+                 (variable_get('scheduled_logout_last_run', 0) ? format_date(variable_get('scheduled_logout_last_run', 0)) : 'Никогда') . '</p>' .
+                 '<p><strong>Время в LA сейчас:</strong> ' . _scheduled_logout_get_la_time() . '</p>' .
+                 '<p><strong>Следующий запуск:</strong> ' . _scheduled_logout_next_run_time() . '</p>' .
+                 '<p><a href="/admin/scheduled-logout/test" class="button">Протестировать сейчас (разлогинить всех)</a></p>' .
+                 '</div>',
+  );
+  
+  $form['cron_info'] = array(
+    '#markup' => '<div style="background: #fcf8e3; padding: 15px; margin-top: 20px; border: 1px solid #faebcc; border-radius: 4px;">' .
+                 '<h3>⚠️ Важно: Настройте Drupal Cron</h3>' .
+                 '<p>Для работы автоматического выхода нужен активный Drupal cron.</p>' .
+                 '<p><strong>Способ 1 (рекомендуется):</strong> Настройте системный cron для запуска Drupal cron каждые 15 минут:</p>' .
+                 '<code>*/15 * * * * wget -O - -q -t 1 ' . url('cron.php', array('absolute' => TRUE, 'query' => array('cron_key' => variable_get('cron_key', 'drupal')))) . '</code>' .
+                 '<p><strong>Способ 2:</strong> Используйте модуль <a href="https://www.drupal.org/project/elysia_cron" target="_blank">Elysia Cron</a> для более гибкой настройки.</p>' .
+                 '<p><strong>Способ 3:</strong> Настройте Poor Man\'s Cron в <a href="/admin/config/system/cron">admin/config/system/cron</a></p>' .
+                 '</div>',
+  );
+  
+  return system_settings_form($form);
+}
+
+/**
+ * Implements hook_cron().
+ */
+function scheduled_logout_cron() {
+  // Check if module is enabled
+  if (!variable_get('scheduled_logout_enabled', 1)) {
+    return;
+  }
+  
+  // Set timezone to Los Angeles
+  $original_timezone = date_default_timezone_get();
+  date_default_timezone_set('America/Los_Angeles');
+  
+  $current_hour = (int) date('H');
+  $current_minute = (int) date('i');
+  $target_hour = (int) variable_get('scheduled_logout_hour', 3);
+  $target_minute = (int) variable_get('scheduled_logout_minute', 0);
+  
+  // Check if it's the scheduled time (within current cron run)
+  if ($current_hour == $target_hour && $current_minute >= $target_minute && $current_minute < $target_minute + 15) {
+    $last_run = variable_get('scheduled_logout_last_run', 0);
+    
+    // Make sure we only run once per day (if last run was more than 23 hours ago)
+    if (REQUEST_TIME - $last_run > 82800) {
+      _scheduled_logout_execute();
+    }
+  }
+  
+  // Restore original timezone
+  date_default_timezone_set($original_timezone);
+}
+
+/**
+ * Execute logout for all users.
+ */
+function _scheduled_logout_execute() {
+  // DISABLED: Delete accesslog entries (preserving site visit history for analytics)
+  // $deleted_accesslog = db_delete('accesslog')->execute();
+  $deleted_accesslog = 0; // Set to 0 since we're preserving accesslog data
+  
+  // Delete all sessions (this logs out users but preserves visit history)
+  $deleted_sessions = db_delete('sessions')->execute();
+  
+  // Update last run time
+  variable_set('scheduled_logout_last_run', REQUEST_TIME);
+  
+  // Log the action
+  watchdog('scheduled_logout', 
+    'Automatic logout executed: accesslog preserved (@accesslog), @sessions sessions deleted', 
+    array('@accesslog' => 'history kept for analytics', '@sessions' => $deleted_sessions),
+    WATCHDOG_INFO
+  );
+  
+  return array(
+    'accesslog' => $deleted_accesslog,
+    'sessions' => $deleted_sessions,
+  );
+}
+
+/**
+ * Test callback - manually trigger logout.
+ */
+function scheduled_logout_test() {
+  $result = _scheduled_logout_execute();
+  
+  drupal_set_message(t('Тест выполнен успешно! Результаты:'));
+  drupal_set_message(t('История посещений (accesslog): СОХРАНЕНА для аналитики'));
+  drupal_set_message(t('Сессии удалены: @count', array('@count' => $result['sessions'])));
+  drupal_set_message(t('Все пользователи разлогинены, но история посещений сохранена.'), 'status');
+  
+  drupal_goto('admin/config/people/scheduled-logout');
+}
+
+/**
+ * Helper function to get current LA time.
+ */
+function _scheduled_logout_get_la_time() {
+  $original_timezone = date_default_timezone_get();
+  date_default_timezone_set('America/Los_Angeles');
+  $time = date('Y-m-d H:i:s (D)');
+  date_default_timezone_set($original_timezone);
+  return $time;
+}
+
+/**
+ * Helper function to calculate next run time.
+ */
+function _scheduled_logout_next_run_time() {
+  $original_timezone = date_default_timezone_get();
+  date_default_timezone_set('America/Los_Angeles');
+  
+  $target_hour = variable_get('scheduled_logout_hour', 3);
+  $target_minute = variable_get('scheduled_logout_minute', 0);
+  $current_time = time();
+  
+  // Create timestamp for today's scheduled time
+  $today_scheduled = strtotime(sprintf('%02d:%02d:00', $target_hour, $target_minute));
+  
+  // If time has passed today, schedule for tomorrow
+  if ($today_scheduled <= $current_time) {
+    $next_run = strtotime(sprintf('tomorrow %02d:%02d:00', $target_hour, $target_minute));
+  } else {
+    $next_run = $today_scheduled;
+  }
+  
+  $result = date('Y-m-d H:i:s (D)', $next_run);
+  date_default_timezone_set($original_timezone);
+  
+  return $result;
+}
